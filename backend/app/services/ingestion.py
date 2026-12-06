@@ -130,10 +130,11 @@ class IngestionCoordinator:
                         fallback.total_available = prev_status.total_available
                         fallback.last_updated = prev_status.last_updated
                 else:
+                    err_detail = str(exc).strip() or type(exc).__name__
                     fallback = adapter.build_status(
                         status="unavailable",
                         record_count=0,
-                        error_message=f"Provider unavailable: {str(exc)[:160]}",
+                        error_message=f"Provider unavailable: {err_detail[:160]}",
                     )
                 self.store.set_status(fallback)
                 if self._on_update is not None:
@@ -164,7 +165,7 @@ class IngestionCoordinator:
             LayerId.GLOBAL_NEWS: 2.0,
             LayerId.WILDFIRES: 2.5,
             LayerId.OCEAN_BUOYS: 3.0,
-            LayerId.AIR_QUALITY: 3.5,
+            LayerId.AIR_QUALITY: 10.0,
             LayerId.WEATHER_ALERTS: 4.0,
             LayerId.VOLCANOES: 4.5,
         }

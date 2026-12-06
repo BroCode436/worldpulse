@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import math
 import time
 from datetime import datetime, timezone
@@ -85,6 +86,110 @@ class OpenSkyAviationAdapter(BaseProviderAdapter):
 
         return [step(-dist_km), [round(lat, 4), round(lon, 4)], step(dist_km)]
 
+    async def _fetch_adsb_lol_fallback(self, t0: float) -> tuple[list[NormalizedEvent], LayerStatus]:
+        """Fallback to open community ADS-B (adsb.lol) across major global hubs if OpenSky blocks cloud IPs."""
+        hubs = [
+            (40.71, -74.00, "New York"),
+            (34.05, -118.24, "Los Angeles"),
+            (51.50, -0.12, "London"),
+            (50.11, 8.68, "Frankfurt"),
+            (25.20, 55.27, "Dubai"),
+            (28.61, 77.20, "Delhi"),
+            (1.35, 103.82, "Singapore"),
+            (35.68, 139.65, "Tokyo"),
+            (-33.87, 151.21, "Sydney"),
+            (-23.55, -46.63, "Sao Paulo"),
+        ]
+
+        async def _query_hub(lat: float, lon: float) -> list[dict]:
+            url = f"https://api.adsb.lol/v2/lat/{lat}/lon/{lon}/dist/250"
+            try:
+                r = await self.client.get(url, headers={"User-Agent": "WorldPulse/1.0"}, timeout=10.0)
+                if r.status_code == 200:
+                    return r.json().get("ac") or []
+            except Exception:
+                pass
+            return []
+
+        results = await asyncio.gather(*(_query_hub(la, lo) for la, lo, _ in hubs))
+        latency = int((time.monotonic() - t0) * 1000)
+        seen_hex: set[str] = set()
+        events: list[NormalizedEvent] = []
+        now_ts = datetime.now(timezone.utc)
+
+        for ac_list in results:
+            for ac in ac_list:
+                icao = str(ac.get("hex") or "").strip()
+                if not icao or icao in seen_hex:
+                    continue
+                lat = ac.get("lat")
+                lon = ac.get("lon")
+                alt_raw = ac.get("alt_geom") or ac.get("alt_baro")
+                if lat is None or lon is None or alt_raw == "ground":
+                    continue
+                try:
+                    lat_f, lon_f = float(lat), float(lon)
+                except (TypeError, ValueError):
+                    continue
+                if not (-90.0 <= lat_f <= 90.0 and -180.0 <= lon_f <= 180.0):
+                    continue
+
+                seen_hex.add(icao)
+                callsign = str(ac.get("flight") or icao).strip() or icao.upper()
+                alt_ft = float(alt_raw) if isinstance(alt_raw, (int, float)) else 28000.0
+                alt_m = alt_ft * 0.3048
+                gs_kt = ac.get("gs")
+                vel_kmh = float(gs_kt) * 1.852 if isinstance(gs_kt, (int, float)) else None
+                vel_ms = (vel_kmh / 3.6) if vel_kmh is not None else None
+                heading = ac.get("track") or ac.get("true_heading")
+                heading_f = float(heading) if isinstance(heading, (int, float)) else None
+
+                events.append(
+                    NormalizedEvent(
+                        id=f"adsb_{icao}",
+                        layer=self.layer_id,
+                        category=self.category,
+                        title=callsign,
+                        subtitle=f"{ac.get('t') or 'Aircraft'} · {int(alt_m):,} m · {int(vel_kmh or 0)} km/h",
+                        lat=lat_f,
+                        lon=lon_f,
+                        altitude_km=round(max(0.1, alt_m / 1000.0), 2),
+                        timestamp=now_ts,
+                        severity=min(1.0, max(0.2, (vel_kmh or 500.0) / 1000.0)),
+                        heading=heading_f,
+                        velocity_kmh=round(vel_kmh, 1) if vel_kmh is not None else None,
+                        provider="adsb.lol Open ADS-B (OpenSky cloud fallback)",
+                        freshness="live",
+                        verified=True,
+                        source_url="https://adsb.lol/",
+                        metrics={
+                            "icao24": icao,
+                            "callsign": callsign,
+                            "aircraft_type": ac.get("t"),
+                            "registration": ac.get("r"),
+                            "altitude_m": round(alt_m, 1),
+                            "velocity_kmh": round(vel_kmh, 1) if vel_kmh is not None else None,
+                            "heading_deg": round(heading_f, 1) if heading_f is not None else None,
+                            "squawk": ac.get("squawk"),
+                        },
+                        trajectory=self._project_path(lat_f, lon_f, heading_f, vel_ms),
+                    )
+                )
+
+        if not events:
+            raise RuntimeError("Both OpenSky Network and adsb.lol fallback returned no aircraft")
+
+        status = self.build_status(
+            status="live",
+            record_count=len(events),
+            data_timestamp=now_ts,
+            latency_ms=latency,
+        )
+        status.provider = "adsb.lol Open ADS-B (OpenSky cloud fallback)"
+        status.coverage_note = "Open community ADS-B across 10 major global aviation hubs (fallback active when OpenSky throttles cloud IPs)."
+        status.total_available = len(events)
+        return events, status
+
     async def fetch(self, bbox: Optional[tuple[float, float, float, float]] = None) -> tuple[list[NormalizedEvent], LayerStatus]:
         t0 = time.monotonic()
         headers, basic_auth = await self._get_auth_headers_or_basic()
@@ -93,15 +198,18 @@ class OpenSkyAviationAdapter(BaseProviderAdapter):
             lamin, lomin, lamax, lomax = bbox
             params = {"lamin": lamin, "lomin": lomin, "lamax": lamax, "lomax": lomax}
 
-        resp = await self._request_with_retry(
-            "GET",
-            self.STATES_URL,
-            params=params or None,
-            headers=headers or None,
-            auth=basic_auth,
-            timeout=25.0,
-            max_retries=1,
-        )
+        try:
+            resp = await self._request_with_retry(
+                "GET",
+                self.STATES_URL,
+                params=params or None,
+                headers=headers or None,
+                auth=basic_auth,
+                timeout=14.0,
+                max_retries=0,
+            )
+        except Exception:
+            return await self._fetch_adsb_lol_fallback(t0)
         latency = int((time.monotonic() - t0) * 1000)
         payload = resp.json()
         states = payload.get("states") or []

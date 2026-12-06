@@ -9,63 +9,32 @@ from typing import Any, Optional
 from app.adapters.base import BaseProviderAdapter
 from app.models.event import LayerCategory, LayerId, LayerStatus, NormalizedEvent
 
-# Distributed global meteorological observation reference grid (60 representative cities/regions)
+# Distributed global meteorological observation reference grid (24 representative global cities/regions)
 GLOBAL_WEATHER_STATIONS: list[tuple[str, str, float, float]] = [
     ("New York", "US", 40.7128, -74.0060),
     ("Los Angeles", "US", 34.0522, -118.2437),
-    ("Chicago", "US", 41.8781, -87.6298),
-    ("Miami", "US", 25.7617, -80.1918),
-    ("Anchorage", "US", 61.2181, -149.9003),
     ("Mexico City", "MX", 19.4326, -99.1332),
-    ("Bogota", "CO", 4.7110, -74.0721),
-    ("Lima", "PE", -12.0464, -77.0428),
     ("Sao Paulo", "BR", -23.5505, -46.6333),
     ("Buenos Aires", "AR", -34.6037, -58.3816),
-    ("Santiago", "CL", -33.4489, -70.6693),
     ("Reykjavik", "IS", 64.1466, -21.9426),
     ("London", "GB", 51.5074, -0.1278),
-    ("Paris", "FR", 48.8566, 2.3522),
-    ("Madrid", "ES", 40.4168, -3.7038),
     ("Berlin", "DE", 52.5200, 13.4050),
-    ("Rome", "IT", 41.9028, 12.4964),
-    ("Stockholm", "SE", 59.3293, 18.0686),
-    ("Athens", "GR", 37.9838, 23.7275),
-    ("Kyiv", "UA", 50.4501, 30.5234),
     ("Istanbul", "TR", 41.0082, 28.9784),
     ("Cairo", "EG", 30.0444, 31.2357),
-    ("Casablanca", "MA", 33.5731, -7.5898),
     ("Lagos", "NG", 6.5244, 3.3792),
     ("Nairobi", "KE", -1.2921, 36.8219),
-    ("Kinshasa", "CD", -4.4419, 15.2663),
     ("Johannesburg", "ZA", -26.2041, 28.0473),
-    ("Riyadh", "SA", 24.7136, 46.6753),
     ("Dubai", "AE", 25.2048, 55.2708),
-    ("Tehran", "IR", 35.6892, 51.3890),
     ("Moscow", "RU", 55.7558, 37.6173),
-    ("Novosibirsk", "RU", 55.0084, 82.9357),
-    ("Tashkent", "UZ", 41.2995, 69.2401),
-    ("Karachi", "PK", 24.8607, 67.0011),
     ("New Delhi", "IN", 28.6139, 77.2090),
     ("Mumbai", "IN", 19.0760, 72.8777),
-    ("Bengaluru", "IN", 12.9716, 77.5946),
-    ("Dhaka", "BD", 23.8103, 90.4125),
-    ("Bangkok", "TH", 13.7563, 100.5018),
     ("Singapore", "SG", 1.3521, 103.8198),
-    ("Jakarta", "ID", -6.2088, 106.8456),
-    ("Manila", "PH", 14.5995, 120.9842),
     ("Beijing", "CN", 39.9042, 116.4074),
-    ("Shanghai", "CN", 31.2304, 121.4737),
-    ("Hong Kong", "HK", 22.3193, 114.1694),
-    ("Taipei", "TW", 25.0330, 121.5654),
     ("Seoul", "KR", 37.5665, 126.9780),
     ("Tokyo", "JP", 35.6762, 139.6503),
     ("Sydney", "AU", -33.8688, 151.2093),
-    ("Perth", "AU", -31.9505, 115.8605),
-    ("Auckland", "NZ", -36.8485, 174.7633),
     ("Honolulu", "US", 21.3069, -157.8583),
-    ("Nuuk", "GL", 64.1814, -51.6941),
     ("Svalbard", "NO", 78.2232, 15.6267),
-    ("McMurdo", "AQ", -77.8419, 166.6863),
 ]
 
 WMO_WEATHER_CODES: dict[int, str] = {
@@ -104,13 +73,88 @@ class OpenMeteoWeatherAdapter(BaseProviderAdapter):
     category = LayerCategory.ATMOSPHERE
     provider_name = "Open-Meteo Weather API"
     provider_url = "https://open-meteo.com/"
-    coverage_note = "55 global synoptic reference coordinates (batch-queried); click any point on Earth for live local forecast."
+    coverage_note = "24 global synoptic reference coordinates (batch-queried); click any point on Earth for live local forecast."
     license_note = "CC BY 4.0 (Non-commercial free tier; commercial license required for paid products)"
     update_interval_sec = 600
     has_historical = True
 
     FORECAST_URL = "https://api.open-meteo.com/v1/forecast"
     ARCHIVE_URL = "https://archive-api.open-meteo.com/v1/archive"
+    METAR_FALLBACK_URL = (
+        "https://aviationweather.gov/api/data/metar"
+        "?ids=KJFK,KLAX,KORD,MMMX,SBGR,SAEZ,BIKF,EGLL,LFPG,EDDF,LTFM,HECA,DNMM,HKJK,FAOR,OMDB,UUEE,VIDP,VABB,WSSS,ZBAA,RKSI,RJTT,YSSY,PHNL"
+        "&format=json"
+    )
+
+    async def _fetch_metar_fallback(self, t0: float) -> tuple[list[NormalizedEvent], LayerStatus]:
+        resp = await self._request_with_retry("GET", self.METAR_FALLBACK_URL, timeout=12.0, max_retries=1)
+        latency = int((time.monotonic() - t0) * 1000)
+        items = resp.json() or []
+        cover_pct_map = {"CLR": 0, "SKC": 0, "FEW": 20, "SCT": 45, "BKN": 75, "OVC": 100}
+        events: list[NormalizedEvent] = []
+        newest_ts: Optional[datetime] = None
+
+        for m in items:
+            lat, lon = m.get("lat"), m.get("lon")
+            if lat is None or lon is None:
+                continue
+            temp = m.get("temp")
+            wspd_kt = m.get("wspd")
+            wind_kmh = round(float(wspd_kt) * 1.852, 1) if wspd_kt is not None else None
+            wdir = m.get("wdir")
+            wdir_val = float(wdir) if isinstance(wdir, (int, float)) else None
+            cover = str(m.get("cover") or "SCT")
+            clouds = cover_pct_map.get(cover, 40)
+            obs_epoch = m.get("obsTime")
+            ts = (
+                datetime.fromtimestamp(int(obs_epoch), tz=timezone.utc)
+                if obs_epoch
+                else datetime.now(timezone.utc)
+            )
+            if newest_ts is None or ts > newest_ts:
+                newest_ts = ts
+
+            name = str(m.get("name") or m.get("icaoId") or "Station").split(",")[0]
+            sev = min(0.85, max(0.15, (wind_kmh or 10.0) / 80.0))
+            events.append(
+                NormalizedEvent(
+                    id=f"metar_{m.get('icaoId', name)}",
+                    layer=self.layer_id,
+                    category=self.category,
+                    title=f"{name} · {temp}°C · {cover}" if temp is not None else f"{name} · {cover}",
+                    subtitle=f"Wind {int(wind_kmh or 0)} km/h · Pressure {m.get('altim', '—')} hPa",
+                    lat=float(lat),
+                    lon=float(lon),
+                    timestamp=ts,
+                    severity=sev,
+                    heading=wdir_val,
+                    velocity_kmh=wind_kmh,
+                    provider="NOAA AviationWeather Global METAR (Open-Meteo fallback)",
+                    freshness="live",
+                    verified=True,
+                    source_url="https://aviationweather.gov/",
+                    region=m.get("name"),
+                    metrics={
+                        "temperature_c": temp,
+                        "dewpoint_c": m.get("dewp"),
+                        "wind_speed_kmh": wind_kmh,
+                        "wind_direction_deg": wdir_val,
+                        "cloud_cover_pct": clouds,
+                        "pressure_hpa": m.get("altim"),
+                        "condition": f"{cover} ({m.get('fltCat', 'VFR')})",
+                        "raw_metar": m.get("rawOb"),
+                    },
+                )
+            )
+
+        status = self.build_status(
+            status="live",
+            record_count=len(events),
+            data_timestamp=newest_ts or datetime.now(timezone.utc),
+            latency_ms=latency,
+        )
+        status.provider = "NOAA AviationWeather Global METAR (Open-Meteo fallback)"
+        return events, status
 
     async def fetch(self) -> tuple[list[NormalizedEvent], LayerStatus]:
         t0 = time.monotonic()
@@ -123,7 +167,10 @@ class OpenMeteoWeatherAdapter(BaseProviderAdapter):
             "current": "temperature_2m,relative_humidity_2m,precipitation,weather_code,cloud_cover,wind_speed_10m,wind_direction_10m,pressure_msl",
             "wind_speed_unit": "kmh",
         }
-        resp = await self._request_with_retry("GET", self.FORECAST_URL, params=params, timeout=20.0)
+        try:
+            resp = await self._request_with_retry("GET", self.FORECAST_URL, params=params, timeout=16.0, max_retries=1)
+        except Exception:
+            return await self._fetch_metar_fallback(t0)
         latency = int((time.monotonic() - t0) * 1000)
         payload = resp.json()
         items = payload if isinstance(payload, list) else [payload]
@@ -240,7 +287,7 @@ class OpenMeteoAirQualityAdapter(BaseProviderAdapter):
     category = LayerCategory.ATMOSPHERE
     provider_name = "Open-Meteo Air Quality (CAMS)"
     provider_url = "https://open-meteo.com/en/docs/air-quality-api"
-    coverage_note = "55 global synoptic reference points via Copernicus CAMS atmospheric reanalysis."
+    coverage_note = "24 global synoptic reference points via Copernicus CAMS atmospheric reanalysis."
     license_note = "CC BY 4.0 (Copernicus Atmosphere Monitoring Service)"
     update_interval_sec = 900
 
